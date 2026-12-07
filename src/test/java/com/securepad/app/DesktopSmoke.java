@@ -155,6 +155,10 @@ public final class DesktopSmoke {
             await(DesktopSmoke::hasDialog, "second tab password prompt");
             enterPassword(ORIGINAL_PASSWORD);
             await(() -> tabs() == 2 && ready(), "multiple tabs");
+            fx(() -> { editor().fireEvent(nextTabKey()); return null; });
+            assertTrue(fx(() -> editor().getText().endsWith("Revised and saved.")));
+            fx(() -> { editor().fireEvent(nextTabKey()); return null; });
+            assertTrue(fx(() -> editor().getText().isEmpty()));
             fx(() -> { editor().setText("Unsaved test text"); return null; });
             menu("Security", "Lock document");
             await(() -> safeFx(() -> editor() == null) && ready(), "unsaved document checkpoint and lock");
@@ -172,6 +176,11 @@ public final class DesktopSmoke {
         } finally {
             Platform.exit();
         }
+    }
+
+    private static javafx.scene.input.KeyEvent nextTabKey() {
+        return new javafx.scene.input.KeyEvent(javafx.scene.input.KeyEvent.KEY_PRESSED, "\t", "\t",
+                javafx.scene.input.KeyCode.TAB, false, true, false, false);
     }
 
     private static void closeApplication(Thread launcher) throws Exception {

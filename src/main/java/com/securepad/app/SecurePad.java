@@ -115,7 +115,7 @@ public final class SecurePad extends Application {
         Scene scene = new Scene(root, 1160, 750);
         scene.getStylesheets().add(getClass().getResource("/securepad.css").toExternalForm());
         scene.addEventFilter(InputEvent.ANY, event -> lastInput = System.nanoTime());
-        scene.addEventFilter(KeyEvent.KEY_PRESSED, this::zoomShortcut);
+        scene.addEventFilter(KeyEvent.KEY_PRESSED, this::editorShortcut);
         scene.setOnDragOver(event -> {
             if (!closing && event.getDragboard().hasFiles()) {
                 event.acceptTransferModes(TransferMode.COPY);
@@ -1122,10 +1122,16 @@ public final class SecurePad extends Application {
         });
     }
 
-    private void zoomShortcut(KeyEvent event) {
-        if (!busy && event.isControlDown() && !event.isAltDown() && !event.isMetaDown()
-                && (event.getCode() == KeyCode.PLUS || event.getCode() == KeyCode.ADD
-                || (event.isShiftDown() && event.getCode() == KeyCode.EQUALS))) {
+    private void editorShortcut(KeyEvent event) {
+        if (busy || closing || !event.isControlDown() || event.isAltDown() || event.isMetaDown()) {
+            return;
+        }
+        KeyCode key = event.getCode();
+        if (key == KeyCode.TAB && !event.isShiftDown()) {
+            nextTab();
+            event.consume();
+        } else if (key == KeyCode.PLUS || key == KeyCode.ADD
+                || (event.isShiftDown() && key == KeyCode.EQUALS)) {
             zoom(1);
             event.consume();
         }
