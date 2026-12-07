@@ -9,6 +9,7 @@ import com.securepad.storage.Documents;
 import com.securepad.storage.Recovery;
 import com.securepad.ui.Brand;
 import com.securepad.ui.Dialogs;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,6 +23,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.prefs.Preferences;
 import java.util.regex.Matcher;
@@ -46,6 +48,8 @@ import javafx.util.Duration;
 
 public final class SecurePad extends Application {
     private static final Pattern WORD = Pattern.compile("\\S+", Pattern.UNICODE_CHARACTER_CLASS);
+    private final BiFunction<FileChooser, Stage, File> savePicker;
+    private final BiFunction<FileChooser, Stage, List<File>> openPicker;
     private final Settings settings = new Settings(Preferences.userRoot().node("com/securepad/v1"));
     private final Recovery recovery = new Recovery(dataDirectory().resolve("recovery"));
     private final SystemTheme systemTheme = new SystemTheme();
@@ -83,6 +87,16 @@ public final class SecurePad extends Application {
     private int untitled;
     private int font;
     private boolean wrap;
+
+    public SecurePad() {
+        this(FileChooser::showSaveDialog, FileChooser::showOpenMultipleDialog);
+    }
+
+    SecurePad(BiFunction<FileChooser, Stage, File> savePicker,
+              BiFunction<FileChooser, Stage, List<File>> openPicker) {
+        this.savePicker = savePicker;
+        this.openPicker = openPicker;
+    }
 
     @Override
     public void start(Stage window) {
@@ -144,7 +158,9 @@ public final class SecurePad extends Application {
         housekeeping.setCycleCount(Timeline.INDEFINITE);
         housekeeping.play();
         window.show();
-        getParameters().getUnnamed().stream().map(Path::of).forEach(pendingOpen::add);
+        if (getParameters() != null) {
+            getParameters().getUnnamed().stream().map(Path::of).forEach(pendingOpen::add);
+        }
         Platform.runLater(this::processOpenQueue);
     }
 
@@ -498,7 +514,7 @@ public final class SecurePad extends Application {
 
     private void chooseOpen() {
         FileChooser chooser = chooser("Open encrypted document", "SecurePad documents (*.spad)", "*.spad");
-        var files = chooser.showOpenMultipleDialog(stage);
+        var files = openPicker.apply(chooser, stage);
         if (files != null) {
             files.stream().map(java.io.File::toPath).forEach(pendingOpen::add);
             processOpenQueue();
@@ -786,7 +802,7 @@ public final class SecurePad extends Application {
         FileChooser chooser = chooser(encrypted ? "Save encrypted document" : "Export plaintext",
                 encrypted ? "SecurePad documents (*.spad)" : "UTF-8 text (*.txt)", "*" + extension);
         chooser.setInitialFileName(name + extension);
-        var file = chooser.showSaveDialog(stage);
+        var file = savePicker.apply(chooser, stage);
         if (file == null) {
             return null;
         }
@@ -815,6 +831,7 @@ public final class SecurePad extends Application {
     private void closeNext(ArrayDeque<DocumentSession> remaining) {
         if (remaining.isEmpty()) {
             housekeeping.stop();
+            worker.shutdown();
             stage.hide();
             Platform.exit();
             return;
@@ -912,7 +929,7 @@ public final class SecurePad extends Application {
             if (session.locked()) {
                 continue;
             }
-            if (session.dirty && (!session.checkpoint || session.recoveredRevision != session.revision)) {
+            if (session.dirty && (lock || !session.checkpoint || session.recoveredRevision != session.revision)) {
                 copies.add(new Snapshot(session, session.editor.getText()));
             } else if (lock) {
                 markLocked(session);
