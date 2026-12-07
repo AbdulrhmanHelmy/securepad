@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="SecurePad document">
+  <path d="M19 9h39l19 19v54a5 5 0 0 1-5 5H24a5 5 0 0 1-5-5z" fill="#3156a4"/>
+  <path d="M58 9v19h19" fill="#a6c1ff"/>
+  <path d="M31 46h33 M31 57h26 M31 68h17" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+</svg>

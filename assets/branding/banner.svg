@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" role="img" aria-labelledby="title">
+  <title id="title">SecurePad — Local encrypted writing</title>
+  <rect width="1200" height="280" rx="28" fill="#1d2028"/>
+  <rect x="43" y="43" width="1114" height="194" rx="18" fill="none" stroke="#424b61" stroke-width="2"/>
+  <rect x="134" y="83" width="114" height="114" rx="29" fill="#a6c1ff"/>
+  <path d="M168 111h31l15 15v45h-46z M199 111v15h15 M178 137h26 M178 148h21 M178 159h14" fill="none" stroke="#172747" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="287" y="141" fill="#edf0f7" font-family="Segoe UI, sans-serif" font-size="66" font-weight="650">SecurePad</text>
+  <text x="291" y="180" fill="#b1bdd5" font-family="Segoe UI, sans-serif" font-size="24">Local encrypted writing for Windows</text>
+</svg>
