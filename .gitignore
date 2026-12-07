@@ -1,0 +1,13 @@
+/target/
+/dist/
+.idea/
+.vscode/
+*.iml
+*.spad
+*.tmp
+*.log
+.env*
+*.p12
+*.pem
+*.key
+*.txt
