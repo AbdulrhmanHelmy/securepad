@@ -26,8 +26,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.prefs.Preferences;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import javax.crypto.AEADBadTagException;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
@@ -47,7 +45,6 @@ import javafx.stage.Stage;
 import javafx.util.Duration;
 
 public final class SecurePad extends Application {
-    private static final Pattern WORD = Pattern.compile("\\S+", Pattern.UNICODE_CHARACTER_CLASS);
     private final BiFunction<FileChooser, Stage, File> savePicker;
     private final BiFunction<FileChooser, Stage, List<File>> openPicker;
     private final Settings settings = new Settings(Preferences.userRoot().node("com/securepad/v1"));
@@ -77,11 +74,17 @@ public final class SecurePad extends Application {
     private VBox findPanel;
     private Stage stage;
     private Timeline housekeeping;
+    private Timeline activations;
     private Timeline metricRefresh;
     private Node welcome;
+    private DocumentSession metricsSession;
+    private DocumentMetrics documentMetrics;
+    private long metricsRevision;
     private boolean busy;
+    private boolean blocking;
     private boolean closing;
     private boolean pendingLock;
+    private boolean opening;
     private long lastInput = System.nanoTime();
     private long nextRecovery = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
     private int untitled;
@@ -108,6 +111,7 @@ public final class SecurePad extends Application {
         tabs.getSelectionModel().selectedItemProperty().addListener((observable, before, after) -> {
             hideFind();
             updateChrome();
+            focusEditor(selected());
         });
         root.setTop(new VBox(titleBar(), menus(), toolbar(), findPanel()));
         root.setCenter(workspace);
@@ -158,13 +162,24 @@ public final class SecurePad extends Application {
         housekeeping.setCycleCount(Timeline.INDEFINITE);
         housekeeping.play();
         window.show();
+        if (Launcher.activation != null) {
+            activations = new Timeline(new KeyFrame(Duration.millis(350),
+                    event -> Platform.runLater(this::receiveActivations)));
+            activations.setCycleCount(Timeline.INDEFINITE);
+            activations.play();
+            stage.showingProperty().addListener((observable, before, showing) -> {
+                if (!showing) {
+                    activations.stop();
+                }
+            });
+        }
         if (getParameters() != null) {
             getParameters().getUnnamed().stream().map(Path::of).forEach(pendingOpen::add);
         }
         Platform.runLater(this::processOpenQueue);
     }
 
-    private static Path dataDirectory() {
+    static Path dataDirectory() {
         String local = System.getenv("LOCALAPPDATA");
         return local == null ? Path.of(System.getProperty("user.home"), ".securepad")
                 : Path.of(local, "SecurePad");
@@ -213,7 +228,19 @@ public final class SecurePad extends Application {
                 item("Unlock document…", (String) null, () -> withDocument(this::unlock)),
                 item("Change password…", (String) null, this::changePassword));
         Menu app = new Menu("Tools", null, item("Settings…", "Ctrl+Comma", this::showSettings));
+        if (System.getProperty("os.name").startsWith("Windows")) {
+            app.getItems().add(item("Windows Default Apps…", (String) null, this::openDefaultApps));
+        }
         return new MenuBar(file, edit, view, security, app);
+    }
+
+    private void openDefaultApps() {
+        try {
+            new ProcessBuilder("explorer.exe", "ms-settings:defaultapps").start();
+        } catch (IOException exception) {
+            Dialogs.error(stage, "Could not open Windows Default Apps",
+                    "Open Windows Settings, select Apps, then Default apps, and search for .spad.");
+        }
     }
 
     private Menu recentMenu() {
@@ -418,33 +445,52 @@ public final class SecurePad extends Application {
     private void updateMetrics() {
         DocumentSession session = selected();
         if (session == null || session.locked()) {
+            metricsSession = null;
+            documentMetrics = null;
             metrics.setText("");
             return;
         }
-        String text = session.editor.getText();
-        int caret = session.editor.getCaretPosition();
-        int line = 1;
-        int previous = -1;
-        for (int newline = text.indexOf('\n'); newline >= 0 && newline < caret; newline = text.indexOf('\n', newline + 1)) {
-            previous = newline;
-            line++;
+        // Bound indexing work on the application thread, including long unwrapped lines.
+        if (session.editor.getLength() > 128 * 1024) {
+            metricsSession = null;
+            documentMetrics = null;
+            metrics.setText("%,d UTF-16 units    |    UTF-8    |    %d px".formatted(session.editor.getLength(), font));
+            return;
         }
-        Matcher words = WORD.matcher(text);
-        int count = 0;
-        while (words.find()) {
-            count++;
+        if (session != metricsSession || session.revision != metricsRevision) {
+            metricsSession = session;
+            metricsRevision = session.revision;
+            documentMetrics = new DocumentMetrics(session.editor.getText());
         }
-        int column = text.codePointCount(previous + 1, caret) + 1;
-        metrics.setText("Ln %d, Col %d    ·    %,d words    ·    %,d chars    ·    UTF-8    ·    %d px".formatted(
-                line, column, count, text.codePointCount(0, text.length()), font));
+        var caret = documentMetrics.location(session.editor.getCaretPosition());
+        metrics.setText("Ln %d, Col %d    |    %,d words    |    %,d chars    |    UTF-8    |    %d px".formatted(
+                caret.line(), caret.column(), documentMetrics.words(), documentMetrics.characters(), font));
     }
 
     private void attach(DocumentSession session, String text) {
         TextArea editor = new TextArea(text);
+        metricsSession = null;
+        editor.setAccessibleText("Document text");
         editor.setTextFormatter(new TextFormatter<>(change -> {
-            int length = change.getControlText().length() + change.getText().length()
-                    - (change.getRangeEnd() - change.getRangeStart());
-            if (!change.isContentChange() || length <= EncryptedFormat.MAX_TEXT_BYTES / 3) {
+            if (!change.isContentChange()) {
+                return change;
+            }
+            int start = change.getRangeStart();
+            int end = change.getRangeEnd();
+            String inserted = change.getText();
+            boolean splitsStart = splitsSurrogate(editor, start);
+            boolean splitsEnd = splitsSurrogate(editor, end);
+            if (inserted.isEmpty() && start < end && (splitsStart || splitsEnd)) {
+                start -= splitsStart ? 1 : 0;
+                end += splitsEnd ? 1 : 0;
+                change.setRange(start, end);
+                change.selectRange(start, start);
+            } else if (splitsStart || splitsEnd || !wellFormed(inserted)) {
+                status.setText("Edit would break a Unicode character");
+                return null;
+            }
+            int length = editor.getLength() + inserted.length() - (end - start);
+            if (length <= EncryptedFormat.MAX_TEXT_BYTES / 3) {
                 return change;
             }
             if (length <= EncryptedFormat.MAX_TEXT_BYTES
@@ -460,16 +506,54 @@ public final class SecurePad extends Application {
             if (session.editor != editor) {
                 return;
             }
-            session.dirty = true;
             session.revision++;
-            session.updateTitle();
-            updateChrome();
+            if (!session.dirty) {
+                session.dirty = true;
+                session.updateTitle();
+                if (selected() == session) {
+                    updateChrome();
+                }
+            }
+            if (selected() == session) {
+                metricRefresh.playFromStart();
+            }
         });
         editor.caretPositionProperty().addListener((observable, before, after) -> metricRefresh.playFromStart());
         session.editor = editor;
         session.tab.setContent(editor);
         session.updateTitle();
-        Platform.runLater(editor::requestFocus);
+        focusEditor(session);
+    }
+
+    private void focusEditor(DocumentSession session) {
+        if (session != null && session.editor != null) {
+            TextArea editor = session.editor;
+            Platform.runLater(() -> {
+                if (selected() == session && session.editor == editor && !blocking) {
+                    editor.requestFocus();
+                }
+            });
+        }
+    }
+
+    private static boolean splitsSurrogate(TextArea editor, int offset) {
+        return offset > 0 && offset < editor.getLength()
+                && Character.isSurrogatePair(editor.getText(offset - 1, offset).charAt(0),
+                        editor.getText(offset, offset + 1).charAt(0));
+    }
+
+    private static boolean wellFormed(String text) {
+        for (int index = 0; index < text.length(); index++) {
+            char current = text.charAt(index);
+            if (Character.isHighSurrogate(current)) {
+                if (++index == text.length() || !Character.isLowSurrogate(text.charAt(index))) {
+                    return false;
+                }
+            } else if (Character.isLowSurrogate(current)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static int utf8Length(String text) {
@@ -531,7 +615,7 @@ public final class SecurePad extends Application {
     }
 
     private void processOpenQueue() {
-        if (busy || closing) {
+        if (busy || closing || opening) {
             return;
         }
         Path path = pendingOpen.poll();
@@ -539,10 +623,34 @@ public final class SecurePad extends Application {
             return;
         }
         if (path.toString().toLowerCase(Locale.ROOT).endsWith(".spad")) {
-            open(path, false);
+            opening = true;
+            try {
+                open(path, false);
+            } finally {
+                opening = false;
+            }
         } else {
             failure(new IOException("Choose a .spad document, or use Import text for a UTF-8 file."));
             Platform.runLater(this::processOpenQueue);
+        }
+    }
+
+    private void receiveActivations() {
+        if (closing || opening || javafx.stage.Window.getWindows().stream().anyMatch(window ->
+                window instanceof Stage dialog && dialog.getOwner() == stage && dialog.isShowing())) {
+            return;
+        }
+        try {
+            List<Path> requests = Launcher.activation.receive();
+            if (!requests.isEmpty()) {
+                stage.setIconified(false);
+                stage.toFront();
+                pendingOpen.addAll(requests);
+                processOpenQueue();
+            }
+        } catch (IOException failure) {
+            activations.stop();
+            failure(failure);
         }
     }
 
@@ -571,6 +679,7 @@ public final class SecurePad extends Application {
         promptOpen(path, recovered ? "Encrypted recovery copy" : displayName(path), opened -> {
             DocumentSession session = new DocumentSession(recovered ? "Recovered document" : displayName(path),
                     recovered ? null : path, opened.recovery(), opened.key());
+            session.savedVersion = recovered ? null : opened.version();
             session.dirty = recovered;
             session.checkpoint = recovered;
             session.recoveredRevision = recovered ? 0 : -1;
@@ -581,7 +690,7 @@ public final class SecurePad extends Application {
         }, recovered ? path : null, true);
     }
 
-    private record Opened(EncryptedFormat.Key key, String text, Path recovery) {}
+    private record Opened(EncryptedFormat.Key key, String text, Path recovery, Documents.Version version) {}
 
     private void promptOpen(Path path, String name, Consumer<Opened> accept, Path checkpoint, boolean queue) {
         var password = Dialogs.password(stage, "Unlock document", name, false);
@@ -594,9 +703,10 @@ public final class SecurePad extends Application {
         run("Authenticating document", () -> {
             try {
                 Path recoveredPath = checkpoint == null ? recovery.allocate() : checkpoint;
-                var opened = Documents.open(path, password.get());
+                byte[] ciphertext = Documents.readEncrypted(path);
+                var opened = EncryptedFormat.open(ciphertext, password.get());
                 try {
-                    return new Opened(opened.key(), Documents.decode(opened.plaintext()), recoveredPath);
+                    return new Opened(opened.key(), Documents.decode(opened.plaintext()), recoveredPath, Documents.version(ciphertext));
                 } catch (IOException | RuntimeException failure) {
                     opened.key().close();
                     throw failure;
@@ -623,16 +733,19 @@ public final class SecurePad extends Application {
         Path source = session.checkpoint ? session.recovery : session.path;
         promptOpen(source, session.name, opened -> {
             session.key = opened.key();
+            if (!session.checkpoint) {
+                session.savedVersion = opened.version();
+            }
             attach(session, opened.text());
             updateChrome();
         }, session.recovery, false);
     }
 
     private void saveSelected(boolean saveAs) {
-        withDocument(session -> save(session, saveAs, () -> {}, () -> {}));
+        withDocument(session -> save(session, saveAs, false, () -> {}, () -> {}));
     }
 
-    private void save(DocumentSession session, boolean saveAs, Runnable done, Runnable cancelled) {
+    private void save(DocumentSession session, boolean saveAs, boolean closeAfter, Runnable done, Runnable cancelled) {
         if (session.locked()) {
             unlock(session);
             cancelled.run();
@@ -643,27 +756,35 @@ public final class SecurePad extends Application {
             cancelled.run();
             return;
         }
-        saveTo(session, target, done, cancelled);
+        saveTo(session, target, closeAfter, done, cancelled);
     }
 
-    private void saveTo(DocumentSession session, Path target, Runnable done, Runnable cancelled) {
+    private void saveTo(DocumentSession session, Path target, boolean closeAfter, Runnable done, Runnable cancelled) {
         String text = session.editor.getText();
-        run("Encrypting document", () -> {
-            Documents.save(target, text, session.key);
-            return removeRecovery(session);
-        }, removed -> {
+        long revision = session.revision;
+        EncryptedFormat.Key key = session.key;
+        boolean sameTarget = target.equals(session.path);
+        Documents.Version savedVersion = session.savedVersion;
+        run("Encrypting document", closeAfter, () -> {
+            Documents.Version expected = sameTarget ? savedVersion : Documents.version(target);
+            Documents.Version written = Documents.saveChecked(target, text, key, expected);
+            return new SaveResult(written, removeRecovery(session));
+        }, saved -> {
             session.path = target;
+            session.savedVersion = saved.version();
             session.name = displayName(target);
-            session.dirty = false;
-            session.checkpoint = !removed;
+            session.dirty = session.revision != revision;
+            session.checkpoint = !saved.recoveryRemoved();
             session.recoveredRevision = -1;
             session.updateTitle();
             updateChrome();
-            reportCleanup(removed);
+            reportCleanup(saved.recoveryRemoved());
             remember(target);
             done.run();
         }, error -> { failure(error); cancelled.run(); });
     }
+
+    private record SaveResult(Documents.Version version, boolean recoveryRemoved) {}
 
     private boolean removeRecovery(DocumentSession session) {
         try {
@@ -716,7 +837,10 @@ public final class SecurePad extends Application {
         if (target.toString().equals(session.path.toString()) || !available(target, session)) {
             return;
         }
-        run("Renaming encrypted document", () -> Files.move(session.path, target), moved -> {
+        run("Renaming encrypted document", () -> {
+            Documents.requireVersion(session.path, session.savedVersion);
+            return Files.move(session.path, target);
+        }, moved -> {
             session.path = moved;
             session.name = displayName(moved);
             session.updateTitle();
@@ -751,9 +875,11 @@ public final class SecurePad extends Application {
                         run("Rotating encryption key", () -> {
                             EncryptedFormat.Key key = null;
                             try {
+                                Documents.Version expected = target.equals(session.path)
+                                        ? session.savedVersion : Documents.version(target);
                                 key = EncryptedFormat.createKey(password);
-                                Documents.save(target, text, key);
-                                return new Rotation(key, removeRecovery(session));
+                                Documents.Version written = Documents.saveChecked(target, text, key, expected);
+                                return new Rotation(key, written, removeRecovery(session));
                             } catch (Exception failure) {
                                 if (key != null) {
                                     key.close();
@@ -765,6 +891,7 @@ public final class SecurePad extends Application {
                         }, rotation -> {
                             session.key.close();
                             session.key = rotation.key();
+                            session.savedVersion = rotation.version();
                             session.path = target;
                             session.name = displayName(target);
                             session.dirty = false;
@@ -778,7 +905,7 @@ public final class SecurePad extends Application {
         });
     }
 
-    private record Rotation(EncryptedFormat.Key key, boolean recoveryRemoved) {}
+    private record Rotation(EncryptedFormat.Key key, Documents.Version version, boolean recoveryRemoved) {}
 
     private void export() {
         withDocument(session -> {
@@ -861,7 +988,7 @@ public final class SecurePad extends Application {
                 "Save the encrypted document before closing?", "Save", "Discard")
                 .ifPresentOrElse(choice -> {
                     if (choice.equals("Save")) {
-                        save(session, false, () -> { remove(session); done.run(); }, () -> closing = false);
+                        save(session, false, true, () -> { remove(session); done.run(); }, () -> closing = false);
                     } else {
                         finishClose(session, done);
                     }
@@ -920,8 +1047,8 @@ public final class SecurePad extends Application {
         snapshot(targets, true, automatic);
     }
 
-    private record Snapshot(DocumentSession session, String text) {}
-    private record SnapshotResult(List<DocumentSession> completed, int failures) {}
+    private record Snapshot(DocumentSession session, String text, long revision, EncryptedFormat.Key key) {}
+    private record SnapshotResult(List<Snapshot> completed, int failures) {}
 
     private void snapshot(Iterable<DocumentSession> targets, boolean lock, boolean automatic) {
         List<Snapshot> copies = new ArrayList<>();
@@ -930,7 +1057,7 @@ public final class SecurePad extends Application {
                 continue;
             }
             if (session.dirty && (lock || !session.checkpoint || session.recoveredRevision != session.revision)) {
-                copies.add(new Snapshot(session, session.editor.getText()));
+                copies.add(new Snapshot(session, session.editor.getText(), session.revision, session.key));
             } else if (lock) {
                 markLocked(session);
             }
@@ -939,22 +1066,23 @@ public final class SecurePad extends Application {
         if (copies.isEmpty()) {
             return;
         }
-        run(lock ? "Protecting unsaved edits" : "Saving encrypted recovery", () -> {
-            List<DocumentSession> completed = new ArrayList<>();
+        run(lock ? "Protecting unsaved edits" : "Saving encrypted recovery", lock, () -> {
+            List<Snapshot> completed = new ArrayList<>();
             int failures = 0;
             for (Snapshot copy : copies) {
                 try {
-                    Documents.save(copy.session().recovery, copy.text(), copy.session().key);
-                    completed.add(copy.session());
+                    Documents.save(copy.session().recovery, copy.text(), copy.key());
+                    completed.add(copy);
                 } catch (IOException | java.security.GeneralSecurityException failure) {
                     failures++;
                 }
             }
             return new SnapshotResult(completed, failures);
         }, result -> {
-            for (DocumentSession session : result.completed()) {
+            for (Snapshot copy : result.completed()) {
+                DocumentSession session = copy.session();
                 session.checkpoint = true;
-                session.recoveredRevision = session.revision;
+                session.recoveredRevision = copy.revision();
                 if (lock) {
                     markLocked(session);
                 }
@@ -992,11 +1120,18 @@ public final class SecurePad extends Application {
     }
 
     private <T> void run(String label, Callable<T> callable, Consumer<T> success, Consumer<Throwable> onFailure) {
+        run(label, true, callable, success, onFailure);
+    }
+
+    private <T> void run(String label, boolean blockEditing, Callable<T> callable,
+                         Consumer<T> success, Consumer<Throwable> onFailure) {
         busy = true;
+        blocking = blockEditing;
         operation.setText(label + "…");
-        Node previousFocus = stage.getScene().getFocusOwner();
-        root.getTop().setDisable(true);
-        workspace.setDisable(true);
+        if (blockEditing) {
+            root.getTop().setDisable(true);
+            workspace.setDisable(true);
+        }
         updateChrome();
         Task<T> task = new Task<>() {
             @Override
@@ -1005,24 +1140,24 @@ public final class SecurePad extends Application {
             }
         };
         task.setOnSucceeded(event -> {
-            finished(previousFocus);
+            finished();
             success.accept(task.getValue());
             Platform.runLater(this::resumeWork);
         });
         task.setOnFailed(event -> {
-            finished(previousFocus);
+            finished();
             onFailure.accept(task.getException());
             Platform.runLater(this::resumeWork);
         });
         worker.execute(task);
     }
 
-    private void finished(Node previousFocus) {
+    private void finished() {
         busy = false;
-        root.getTop().setDisable(false);
-        workspace.setDisable(false);
-        if (previousFocus != null && previousFocus.getScene() == stage.getScene() && stage.isFocused()) {
-            previousFocus.requestFocus();
+        if (blocking) {
+            blocking = false;
+            root.getTop().setDisable(false);
+            workspace.setDisable(false);
         }
         updateChrome();
     }
@@ -1123,12 +1258,12 @@ public final class SecurePad extends Application {
     }
 
     private void editorShortcut(KeyEvent event) {
-        if (busy || closing || !event.isControlDown() || event.isAltDown() || event.isMetaDown()) {
+        if (blocking || closing || !event.isControlDown() || event.isAltDown() || event.isMetaDown()) {
             return;
         }
         KeyCode key = event.getCode();
-        if (key == KeyCode.TAB && !event.isShiftDown()) {
-            nextTab();
+        if (key == KeyCode.TAB) {
+            cycleTab(event.isShiftDown() ? -1 : 1);
             event.consume();
         } else if (key == KeyCode.PLUS || key == KeyCode.ADD
                 || (event.isShiftDown() && key == KeyCode.EQUALS)) {
@@ -1155,8 +1290,12 @@ public final class SecurePad extends Application {
     }
 
     private void nextTab() {
+        cycleTab(1);
+    }
+
+    private void cycleTab(int step) {
         if (!tabs.getTabs().isEmpty()) {
-            int next = (tabs.getSelectionModel().getSelectedIndex() + 1) % tabs.getTabs().size();
+            int next = Math.floorMod(tabs.getSelectionModel().getSelectedIndex() + step, tabs.getTabs().size());
             tabs.getSelectionModel().select(next);
         }
     }

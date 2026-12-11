@@ -8,13 +8,42 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Objects;
 import java.util.Arrays;
 
 public final class Documents {
     private Documents() {}
+
+    public record Version(String sha256) {}
+
+    public static Version version(byte[] ciphertext) {
+        try {
+            return new Version(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(ciphertext)));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    public static Version version(Path path) throws IOException {
+        try {
+            return version(readBounded(path, EncryptedFormat.MAX_FILE_BYTES));
+        } catch (NoSuchFileException missing) {
+            return null;
+        }
+    }
+
+    public static void requireVersion(Path path, Version expected) throws IOException {
+        if (!Objects.equals(expected, version(path))) {
+            throw new IOException("The file changed outside SecurePad. Use Save As to keep your edits in a new file.");
+        }
+    }
 
     public static byte[] readEncrypted(Path path) throws IOException {
         byte[] bytes = readBounded(path, EncryptedFormat.MAX_FILE_BYTES);
@@ -40,10 +69,23 @@ public final class Documents {
         }
     }
 
+    public static Version saveChecked(Path path, String text, EncryptedFormat.Key key, Version expected)
+            throws IOException, GeneralSecurityException {
+        byte[] bytes = encode(text);
+        try {
+            byte[] ciphertext = EncryptedFormat.seal(bytes, key);
+            Version written = version(ciphertext);
+            atomicWrite(path, ciphertext, () -> requireVersion(path, expected), false, expected == null);
+            return written;
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
     public static void exportText(Path path, String text) throws IOException {
         byte[] bytes = encode(text);
         try {
-            Files.write(path, bytes);
+            atomicWrite(path, bytes, () -> {}, true);
         } finally {
             Arrays.fill(bytes, (byte) 0);
         }
@@ -92,9 +134,32 @@ public final class Documents {
     }
 
     private static void atomicWrite(Path path, byte[] bytes) throws IOException {
+        atomicWrite(path, bytes, () -> {});
+    }
+
+    @FunctionalInterface
+    private interface CommitCheck {
+        void verify() throws IOException;
+    }
+
+    private static void atomicWrite(Path path, byte[] bytes, CommitCheck check) throws IOException {
+        atomicWrite(path, bytes, check, false);
+    }
+
+    private static void atomicWrite(Path path, byte[] bytes, CommitCheck check, boolean privateFile) throws IOException {
+        atomicWrite(path, bytes, check, privateFile, false);
+    }
+
+    private static void atomicWrite(Path path, byte[] bytes, CommitCheck check,
+                                    boolean privateFile, boolean newTarget) throws IOException {
         Path target = path.toAbsolutePath();
-        Path temporary = Files.createTempFile(target.getParent(), ".securepad-", ".tmp");
+        Path temporary = privateFile
+                ? Files.createTempFile(target.getParent(), ".securepad-", ".tmp", PrivateFiles.permissions(false))
+                : Files.createTempFile(target.getParent(), ".securepad-", ".tmp");
         try {
+            if (privateFile && System.getProperty("os.name").startsWith("Windows")) {
+                PrivateFiles.requirePrivateWindowsAcl(temporary);
+            }
             try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                 ByteBuffer buffer = ByteBuffer.wrap(bytes);
                 while (buffer.hasRemaining()) {
@@ -102,7 +167,14 @@ public final class Documents {
                 }
                 channel.force(true);
             }
-            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            check.verify();
+            if (newTarget && System.getProperty("os.name").startsWith("Windows")) {
+                // Windows' same-directory move without replacement fails if a competing file
+                // appears after the check. ATOMIC_MOVE permits replacement on this provider.
+                Files.move(temporary, target);
+            } else {
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            }
         } finally {
             Files.deleteIfExists(temporary);
         }

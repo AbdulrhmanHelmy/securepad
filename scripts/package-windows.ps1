@@ -1,7 +1,9 @@
 param(
     [ValidateSet('msi', 'exe')]
     [string]$Installer = 'msi',
-    [switch]$PortableOnly
+    [switch]$PortableOnly,
+    [string]$SigningThumbprint,
+    [string]$TimestampUrl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +13,18 @@ function Invoke-Checked([string]$command, [string[]]$arguments) {
     & $command @arguments
     if ($LASTEXITCODE -ne 0) {
         throw "$command failed with exit code $LASTEXITCODE"
+    }
+}
+
+if ($SigningThumbprint -and !$TimestampUrl) { throw 'A trusted RFC 3161 timestamp URL is required for signing' }
+
+function Sign-Artifact([string]$file) {
+    if (!$SigningThumbprint) { return }
+    Invoke-Checked signtool.exe @('sign', '/sha1', $SigningThumbprint, '/fd', 'SHA256',
+        '/tr', $TimestampUrl, '/td', 'SHA256', $file)
+    Invoke-Checked signtool.exe @('verify', '/pa', '/all', '/tw', $file)
+    if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'Valid') {
+        throw "Windows could not validate the signature for $file"
     }
 }
 
@@ -37,7 +51,8 @@ $association = Join-Path $work 'spad.properties'
     "icon=$($inputDir.Replace('\','/'))/SecurePadDocument.ico"
 ) | Set-Content -Encoding ascii $association
 
-$platform = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'This packaging procedure supports validated Windows x64 builds only' }
+$platform = 'x64'
 $jdk = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin/jpackage.exe' } else { 'jpackage.exe' }
 $common = @('--name', 'SecurePad', '--vendor', 'SecurePad contributors',
     '--app-version', $version, '--description', 'Local encrypted text editor for Windows',
@@ -47,6 +62,7 @@ Invoke-Checked $jdk ($common + @('--type', 'app-image', '--input', $inputDir,
     '--add-modules', 'java.desktop,java.logging,java.prefs,jdk.unsupported,jdk.crypto.ec'))
 
 $appImage = Join-Path $outputDir 'SecurePad'
+Sign-Artifact (Join-Path $appImage 'SecurePad.exe')
 $portable = Join-Path $project "dist/SecurePad-$version-windows-$platform-portable.zip"
 Invoke-Checked tar.exe @('-a', '-c', '-f', $portable, '-C', $outputDir, 'SecurePad')
 $publishedFiles = @($portable)
@@ -58,6 +74,7 @@ if (!$PortableOnly) {
     if (!$installerFile) { throw 'jpackage did not produce an installer' }
     $installTarget = Join-Path $project "dist/SecurePad-$version-windows-$platform.$Installer"
     Copy-Item -LiteralPath $installerFile.FullName -Destination $installTarget
+    Sign-Artifact $installTarget
     $publishedFiles += $installTarget
 }
 $publishedFiles | ForEach-Object {

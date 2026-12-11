@@ -18,8 +18,12 @@ jobs:
         with:
           distribution: microsoft
           java-version: '21'
+          check-latest: true
           cache: maven
       - run: mvn -B -ntp verify
+      - name: Check resolved Maven dependency advisories
+        shell: pwsh
+        run: ./scripts/check-dependencies.ps1
 
   windows:
     runs-on: windows-2025
@@ -29,6 +33,7 @@ jobs:
         with:
           distribution: microsoft
           java-version: '21'
+          check-latest: true
           cache: maven
       - name: Prepare WiX 3.14.1
         shell: pwsh
@@ -41,6 +46,9 @@ jobs:
           }
           Expand-Archive $archive $wix
           $wix | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Exercise desktop document workflows
+        shell: pwsh
+        run: ./scripts/test-desktop.ps1
       - name: Build Windows artifacts
         shell: pwsh
         run: ./scripts/package-windows.ps1
@@ -55,3 +63,26 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
           if-no-files-found: error
+
+  release-draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [test, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Stage a draft release for owner review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --name securepad-windows-x64 --dir release-files
+          (cd release-files && tr -d '\r' < SHA256SUMS | sha256sum --check --strict -)
+          version="${GITHUB_REF_NAME#v}"
+          installer="release-files/SecurePad-$version-windows-x64.msi"
+          portable="release-files/SecurePad-$version-windows-x64-portable.zip"
+          test -f "$installer" && test -f "$portable"
+          gh release create "$GITHUB_REF_NAME" "$installer" "$portable" release-files/SHA256SUMS \
+            --draft --verify-tag --generate-notes --title "SecurePad $version"

@@ -2,6 +2,13 @@ package com.securepad.app;
 
 import com.securepad.settings.Settings;
 import com.securepad.storage.Documents;
+import com.securepad.storage.Recovery;
+import com.sun.jna.Native;
+import com.sun.jna.Pointer;
+import com.sun.jna.WString;
+import com.sun.jna.ptr.IntByReference;
+import com.sun.jna.win32.StdCallLibrary;
+import java.util.concurrent.atomic.AtomicReference;
 import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,6 +32,10 @@ import javafx.scene.control.MenuBar;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextArea;
+import javafx.scene.control.skin.TextAreaSkin;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.MouseButton;
+import javafx.scene.robot.Robot;
 
 import javafx.stage.Stage;
 import javafx.stage.Window;
@@ -50,10 +61,32 @@ public final class DesktopSmoke {
     private DesktopSmoke() {}
 
     public static void main(String[] args) throws Exception {
+        try {
+            run(args);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void run(String[] args) throws Exception {
+        if (args[0].equals("fixture")) {
+            try (var key = com.securepad.crypto.EncryptedFormat.createKey(ORIGINAL_PASSWORD.toCharArray())) {
+                Documents.save(Path.of(args[1]), SAMPLE, key);
+            }
+            return;
+        }
         Path output = Path.of(args[0]).toAbsolutePath();
         Files.createDirectories(output);
         Path file = Path.of(args[1]).toAbsolutePath();
-        boolean reopen = args.length == 3;
+        String expectedMode = System.getProperty("securepad.desktop.expectedMode");
+        String mode = args.length == 3 ? args[2] : "";
+        if (!List.of("smoke", "reopen", "native").contains(mode) || !mode.equals(expectedMode)) {
+            throw new IllegalArgumentException("Desktop test expected mode " + expectedMode
+                    + " but received " + mode + " (" + args.length + " arguments)");
+        }
+        System.out.println("Active desktop test mode: " + mode);
+        boolean reopen = mode.equals("reopen");
 
         var preferences = Preferences.userRoot().node("com/securepad/v1");
         var settings = new Settings(preferences);
@@ -84,6 +117,9 @@ public final class DesktopSmoke {
                 enterPassword(NEW_PASSWORD);
                 await(() -> safeFx(() -> editor() != null && editor().getText().endsWith("Revised and saved.")),
                         "opening the saved document after restarting SecurePad");
+                if (System.getProperty("os.name").startsWith("Windows")) {
+                    testForwardedActivation(file);
+                }
                 closeApplication(launcher);
                 System.out.println("Restart smoke passed with the rotated password.");
                 return;
@@ -94,12 +130,29 @@ public final class DesktopSmoke {
             capture(fx(() -> dialog().getScene()), output.resolve("password-dialog.png"));
             enterPassword(ORIGINAL_PASSWORD);
             await(() -> safeFx(() -> editor() != null), "new text editor");
+            if (mode.equals("native")) {
+                testNativeNavigation();
+            }
+            testUnicodeEdits();
             fx(() -> { editor().setText(SAMPLE); return null; });
 
             menu("File", "Save");
 
             await(() -> Files.exists(file) && ready(), "first encrypted save");
             assertText(file, ORIGINAL_PASSWORD, SAMPLE);
+            fx(() -> {
+                fireMenu("File", "Save");
+                assertFalse(editor().isDisabled());
+                editor().appendText("Edit during save");
+                return null;
+            });
+            await(DesktopSmoke::ready, "save of earlier revision completed");
+            assertText(file, ORIGINAL_PASSWORD, SAMPLE);
+            assertTrue(fx(() -> editor().getText().endsWith("Edit during save")));
+            assertTrue(fx(() -> mainStage().getScene().lookup(".status-state").toString().contains("Unsaved edits")));
+            fx(() -> { editor().setText(SAMPLE); return null; });
+            menu("File", "Save");
+            await(() -> safeFx(() -> mainStage().getScene().lookup(".status-state").toString().contains("Saved encrypted")), "save of current revision");
             await(() -> safeFx(() -> mainStage().getTitle().contains("Field notes")), "saved document title");
             capture(fx(() -> mainStage().getScene()), output.resolve("editor-dark.png"));
 
@@ -159,13 +212,13 @@ public final class DesktopSmoke {
             assertTrue(fx(() -> editor().getText().endsWith("Revised and saved.")));
             fx(() -> { editor().fireEvent(nextTabKey()); return null; });
             assertTrue(fx(() -> editor().getText().isEmpty()));
-            fx(() -> { editor().setText("Unsaved test text"); return null; });
+            testPeriodicRecovery(preferences);
             menu("Security", "Lock document");
             await(() -> safeFx(() -> editor() == null) && ready(), "unsaved document checkpoint and lock");
             button("Unlock document");
             await(DesktopSmoke::hasDialog, "checkpoint password prompt");
             enterPassword(ORIGINAL_PASSWORD);
-            await(() -> safeFx(() -> editor() != null && editor().getText().equals("Unsaved test text")),
+            await(() -> safeFx(() -> editor() != null && editor().getText().equals("Unsaved test text with a later edit")),
                     "unsaved text recovered after unlock");
             menu("File", "Close tab");
             await(DesktopSmoke::hasDialog, "unsaved close confirmation");
@@ -175,6 +228,231 @@ public final class DesktopSmoke {
             System.out.println("Desktop smoke passed and captured four application screenshots.");
         } finally {
             Platform.exit();
+        }
+    }
+
+    private static void testPeriodicRecovery(Preferences preferences) throws Exception {
+        String initial = "Unsaved test text";
+        String suffix = " with a later edit";
+        var editableDuringRecovery = new AtomicReference<Boolean>();
+        Recovery recovery = new Recovery(Path.of(System.getenv("LOCALAPPDATA"), "SecurePad", "recovery"));
+        fx(() -> {
+            TextArea area = editor();
+            area.setText(initial);
+            var activity = mainStage().getScene().lookup(".progress-indicator").getParent();
+            activity.visibleProperty().addListener((observable, before, showing) -> {
+                if (showing && editableDuringRecovery.compareAndSet(null, !area.isDisabled())) {
+                    area.appendText(suffix);
+                }
+            });
+            preferences.putBoolean("autosave", true);
+            return null;
+        });
+        await(() -> editableDuringRecovery.get() != null && ready(), "first periodic checkpoint", 24);
+        assertEquals(Boolean.TRUE, editableDuringRecovery.get());
+        Path checkpoint = recovery.list().getFirst();
+        assertText(checkpoint, ORIGINAL_PASSWORD, initial);
+        Documents.Version firstVersion = Documents.version(checkpoint);
+        await(() -> {
+            try {
+                return ready() && !firstVersion.equals(Documents.version(checkpoint));
+            } catch (java.io.IOException failure) {
+                throw new AssertionError(failure);
+            }
+        }, "checkpoint of the later edit", 24);
+        assertText(checkpoint, ORIGINAL_PASSWORD, initial + suffix);
+        fx(() -> { preferences.putBoolean("autosave", false); return null; });
+    }
+
+    private static void testUnicodeEdits() throws Exception {
+        fx(() -> {
+            TextArea area = editor();
+            String emoji = "\uD83D\uDE42";
+            area.setText("\u0646\u064e " + emoji);
+            area.insertText(area.getLength(), "\uD83D");
+            assertEquals("\u0646\u064e " + emoji, area.getText());
+            area.deleteText(area.getLength() - 1, area.getLength());
+            assertEquals("\u0646\u064e ", area.getText());
+            area.undo();
+            assertEquals("\u0646\u064e " + emoji, area.getText());
+            return null;
+        });
+    }
+
+    private interface ForegroundWindow extends StdCallLibrary {
+        ForegroundWindow WINDOWS = Native.load("User32", ForegroundWindow.class);
+
+        Pointer GetForegroundWindow();
+        int GetWindowThreadProcessId(Pointer window, IntByReference process);
+        Pointer GetKeyboardLayout(int thread);
+        Pointer LoadKeyboardLayoutW(WString layout, int flags);
+        Pointer ActivateKeyboardLayout(Pointer layout, int flags);
+    }
+
+    private static void testForwardedActivation(Path original) throws Exception {
+        Path second = original.resolveSibling("ملاحظات test.spad");
+        try {
+            try (var key = com.securepad.crypto.EncryptedFormat.createKey(ORIGINAL_PASSWORD.toCharArray())) {
+                Documents.save(second, SAMPLE, key);
+            }
+            Process sender = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString(),
+                    "-cp", System.getProperty("java.class.path"), Launcher.class.getName(),
+                    second.toString(), original.toString()).inheritIO().start();
+            try {
+                await(DesktopSmoke::hasDialog, "forwarded password prompt in the primary process");
+                enterPassword(ORIGINAL_PASSWORD);
+                await(() -> tabs() == 2 && safeFx(() -> editor().getText().endsWith("Revised and saved.")),
+                        "forwarded documents to open and select the original tab");
+                fx(() -> {
+                    var pane = (TabPane) mainStage().getScene().lookup(".tab-pane");
+                    pane.getSelectionModel().select(1);
+                    assertEquals(SAMPLE, editor().getText());
+                    return null;
+                });
+                assertTrue(sender.waitFor(8, TimeUnit.SECONDS), "Activation sender must exit");
+                assertEquals(0, sender.exitValue());
+                System.out.println("Single-instance forwarding passed for Arabic filename and duplicate document.");
+            } finally {
+                if (sender.isAlive()) {
+                    sender.destroy();
+                }
+            }
+        } finally {
+            Files.deleteIfExists(second);
+        }
+    }
+
+    private static boolean ownsForegroundWindow() {
+        var process = new IntByReference();
+        Pointer foreground = ForegroundWindow.WINDOWS.GetForegroundWindow();
+        return foreground != null && ForegroundWindow.WINDOWS.GetWindowThreadProcessId(foreground, process) != 0
+                && Integer.toUnsignedLong(process.getValue()) == ProcessHandle.current().pid();
+    }
+
+    private static void testNativeNavigation() throws Exception {
+        fx(() -> {
+            mainStage().toFront();
+            mainStage().requestFocus();
+            return null;
+        });
+        System.out.println("Waiting for the SecurePad test window to own the Windows foreground.");
+        await(DesktopSmoke::ownsForegroundWindow, "SecurePad to own the Windows foreground", 60);
+        fx(() -> {
+            if (!editor().isFocused()) {
+                var point = editor().localToScreen(20, 20);
+                assertNotNull(point, "The editor must be visible for native focus acquisition");
+                Robot robot = new Robot();
+                robot.mouseMove(point);
+                robot.mouseClick(MouseButton.PRIMARY);
+            }
+            return null;
+        });
+        await(() -> safeFx(() -> mainStage().isFocused() && editor().isFocused()),
+                "SecurePad main window and editor to own keyboard focus");
+        var previous = fx(() -> ForegroundWindow.WINDOWS.GetKeyboardLayout(0));
+        try {
+            activateLayout("00000409");
+            testEnglishNavigation();
+            activateLayout("00000401");
+            press(KeyCode.A);
+            await(() -> safeFx(() -> editor().getText().equals("ش\ncx")), "native Arabic selection replacement");
+            press(KeyCode.Z, KeyCode.CONTROL);
+            await(() -> safeFx(() -> editor().getText().equals("ab\ncx")), "native Undo after Arabic input");
+            press(KeyCode.HOME, KeyCode.CONTROL);
+            press(KeyCode.RIGHT, KeyCode.SHIFT);
+            await(() -> safeFx(() -> editor().getSelectedText().equals("a")), "selection after layout switch");
+            press(KeyCode.DELETE);
+            await(() -> safeFx(() -> editor().getText().equals("b\ncx") && editor().getCaretPosition() == 0),
+                    "native Delete");
+            press(KeyCode.END, KeyCode.CONTROL);
+            press(KeyCode.BACK_SPACE);
+            await(() -> safeFx(() -> editor().getText().equals("b\nc") && editor().getCaretPosition() == 3),
+                    "native Backspace");
+            System.out.println("Native Arabic input, English/Arabic layout switching, deletion and undo passed.");
+        } finally {
+            fx(() -> ForegroundWindow.WINDOWS.ActivateKeyboardLayout(previous, 0));
+        }
+    }
+
+    private static void activateLayout(String identifier) throws Exception {
+        fx(() -> {
+            var windows = ForegroundWindow.WINDOWS;
+            Pointer layout = windows.LoadKeyboardLayoutW(new WString(identifier), 1);
+            assertNotNull(layout, "Could not load Windows keyboard layout " + identifier);
+            assertEquals(layout, windows.GetKeyboardLayout(0), "Active editor keyboard layout");
+            System.out.println("Active Windows keyboard layout: " + identifier);
+            return null;
+        });
+    }
+
+    private static void testEnglishNavigation() throws Exception {
+        press(KeyCode.A);
+        press(KeyCode.B);
+        press(KeyCode.ENTER);
+        press(KeyCode.C);
+        press(KeyCode.D);
+        try {
+            await(() -> safeFx(() -> editor().getText().equals("ab\ncd")), "native typing");
+        } catch (AssertionError timeout) {
+            var actual = fx(() -> editor().getText().codePoints().boxed().toList());
+            throw new AssertionError("Synthetic native typing produced code points " + actual, timeout);
+        }
+        press(KeyCode.LEFT);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 4), "Left arrow");
+        press(KeyCode.UP);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 1), "Up arrow");
+        press(KeyCode.RIGHT);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 2), "Right arrow");
+        press(KeyCode.DOWN);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 5), "Down arrow");
+        press(KeyCode.LEFT, KeyCode.SHIFT);
+        await(() -> safeFx(() -> editor().getSelectedText().equals("d")), "native Shift+Left selection");
+        press(KeyCode.X);
+        await(() -> safeFx(() -> editor().getText().equals("ab\ncx")), "native selection replacement");
+        press(KeyCode.Z, KeyCode.CONTROL);
+        await(() -> safeFx(() -> editor().getText().equals("ab\ncd")), "native Undo");
+        press(KeyCode.Y, KeyCode.CONTROL);
+        await(() -> safeFx(() -> editor().getText().equals("ab\ncx")), "native Redo");
+        press(KeyCode.HOME);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 3), "Home");
+        press(KeyCode.END);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 5), "End");
+        press(KeyCode.HOME, KeyCode.CONTROL);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 0), "Ctrl+Home");
+        press(KeyCode.END, KeyCode.CONTROL);
+        await(() -> safeFx(() -> editor().getCaretPosition() == 5), "Ctrl+End");
+
+        fx(() -> {
+            TextArea area = editor();
+            var bounds = ((TextAreaSkin) area.getSkin()).getCharacterBounds(0);
+            var point = area.localToScreen(bounds.getMinX() + bounds.getWidth() / 2,
+                    bounds.getMinY() + bounds.getHeight() / 2);
+            assertTrue(ownsForegroundWindow(), "SecurePad lost the Windows foreground before mouse input");
+            Robot robot = new Robot();
+            robot.mouseMove(point);
+            robot.mouseClick(MouseButton.PRIMARY);
+            robot.mouseClick(MouseButton.PRIMARY);
+            return null;
+        });
+        await(() -> safeFx(() -> editor().getSelectedText().equals("ab")), "native double-click word selection");
+        System.out.println("Native typing, navigation, selection, undo/redo and mouse selection passed.");
+    }
+
+    private static void press(KeyCode key, KeyCode... modifiers) throws Exception {
+        assertTrue(ownsForegroundWindow(), "SecurePad lost the Windows foreground before keyboard input");
+        assertTrue(fx(() -> mainStage().isFocused() && editor().isFocused()), "Editor lost keyboard focus");
+        var keyboard = new java.awt.Robot();
+        keyboard.setAutoDelay(25);
+        for (KeyCode modifier : modifiers) {
+            keyboard.keyPress(modifier.getCode());
+        }
+        try {
+            keyboard.keyPress(key.getCode());
+            keyboard.keyRelease(key.getCode());
+        } finally {
+            for (KeyCode modifier : modifiers) {
+                keyboard.keyRelease(modifier.getCode());
+            }
         }
     }
 
@@ -231,7 +509,7 @@ public final class DesktopSmoke {
     }
 
     private static boolean ready() {
-        return safeFx(() -> mainStage() != null && !mainStage().getScene().lookup(".toolbar-band").isDisabled());
+        return safeFx(() -> mainStage() != null && !mainStage().getScene().lookup(".progress-indicator").getParent().isVisible());
     }
 
     private static boolean hasDialog() {
@@ -239,11 +517,13 @@ public final class DesktopSmoke {
     }
 
     private static void menu(String name, String label) {
-        Platform.runLater(() -> {
-            var bar = (MenuBar) mainStage().getScene().lookup(".menu-bar");
-            bar.getMenus().stream().filter(menu -> menu.getText().equals(name)).findFirst().orElseThrow()
-                    .getItems().stream().filter(item -> label.equals(item.getText())).findFirst().orElseThrow().fire();
-        });
+        Platform.runLater(() -> fireMenu(name, label));
+    }
+
+    private static void fireMenu(String name, String label) {
+        var bar = (MenuBar) mainStage().getScene().lookup(".menu-bar");
+        bar.getMenus().stream().filter(menu -> menu.getText().equals(name)).findFirst().orElseThrow()
+                .getItems().stream().filter(item -> label.equals(item.getText())).findFirst().orElseThrow().fire();
     }
 
     private static void button(String label) {
@@ -305,7 +585,11 @@ public final class DesktopSmoke {
     }
 
     private static void await(BooleanSupplier condition, String action) throws InterruptedException {
-        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        await(condition, action, 12);
+    }
+
+    private static void await(BooleanSupplier condition, String action, int seconds) throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (!condition.getAsBoolean()) {
             assertTrue(System.nanoTime() < until, "Timed out waiting for " + action);
             Thread.sleep(80);

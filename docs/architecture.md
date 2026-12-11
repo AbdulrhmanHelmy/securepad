@@ -11,15 +11,25 @@
 | `settings`, `security` | Java Preferences, Windows appearance and current-session lock detection |
 
 The JavaFX thread owns document and window state. A single background worker
-serializes reads, key derivation and writes. The editor and document commands
-are disabled during a storage operation so key ownership and edit snapshots
-stay consistent. The status bar displays progress while the worker is busy.
+serializes reads, key derivation and writes. Routine saves and recovery use
+immutable text snapshots with their captured revisions. Editing and keyboard
+tab switching remain available during those writes. Storage commands wait for
+the current write to finish so they cannot release an in-use key. Closing
+after saving, locking, and password rotation suspend editing. The status bar
+displays progress while the worker is busy.
+
+Normal saves compare the last observed ciphertext digest with the target
+immediately before replacement. The comparison narrows the race with
+external writers. An external process can still replace the path between
+the check and the atomic move.
 
 Encrypted writes seal the document in memory, write ciphertext to a temporary
 file beside the target, flush it, then atomically move it into place. File
 systems that reject atomic replacement cause saves to fail. Java provides no
 portable Windows directory sync, so a sudden power loss can still affect
-durability. No plaintext staging file is used.
+durability. Encrypted saves stage ciphertext only. Explicit plaintext exports
+stage plaintext beside the destination for atomic replacement. A crash or
+forced termination can leave that plaintext staging file behind.
 
 With recovery enabled, dirty tabs are checkpointed about every 15 seconds.
 Locking dirty tabs writes a checkpoint even with periodic snapshots disabled.

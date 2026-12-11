@@ -23,13 +23,29 @@ in crash dumps and hibernation files. Use operating-system protections
 appropriate to the data you handle.
 
 Normal saves and recovery intentionally write only ciphertext. Plaintext
-import leaves the original file where it was. Explicit plaintext export
-creates a readable file. Copying text can expose it to other applications
+import leaves the original file where it was. Copying text can expose it to other applications
 and Windows clipboard history. Optional clipboard clearing removes the
 current clipboard contents and cannot retract earlier copies or history.
 Windows may record recent paths independently of SecurePad settings.
 
-Keep backups of important encrypted files. Atomic replacement protects
+An ordinary save checks the target's ciphertext digest before replacement.
+This detects older external edits and deletions but cannot exclude a writer in
+the interval between the check and the move. Keep backups of important
+encrypted files. Atomic replacement protects
 against partial application writes. It cannot guarantee recovery of every
 keystroke after power loss or disk failure. Recovery can restore only the
 latest successful checkpoint. This project has no independent security audit.
+
+## Windows activation and plaintext export
+
+The Windows instance directory uses an owner-only ACL. Secondary launchers
+queue absolute document paths, and the instance holding the Windows file lock
+opens them through the regular password prompt. Queued paths may survive a
+process crash. Treat the filenames and directories as local metadata.
+
+Plaintext export writes to a private staging file next to the destination and
+renames it after writing. Ordinary errors trigger staging-file cleanup.
+An abrupt process or system shutdown can leave a readable, owner-only
+`.securepad-*.tmp` file in the destination directory. Delete that file if it
+is no longer needed. Exported plaintext remains readable to users with access
+to it and may be captured by backup or sync software.

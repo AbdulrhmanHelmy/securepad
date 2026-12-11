@@ -7,15 +7,18 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3156a4" alt="MIT license"></a>
 </div>
 
+## Download SecurePad
+
+- [Windows x64 Installer](https://github.com/AbdulrhmanHelmy/securepad/releases/download/v1.1.0/SecurePad-1.1.0-windows-x64.msi)
+- [Windows x64 Portable Edition](https://github.com/AbdulrhmanHelmy/securepad/releases/download/v1.1.0/SecurePad-1.1.0-windows-x64-portable.zip)
+- [SHA-256 Checksums](https://github.com/AbdulrhmanHelmy/securepad/releases/download/v1.1.0/SHA256SUMS)
+- [Latest GitHub Release](https://github.com/AbdulrhmanHelmy/securepad/releases/latest)
+
+Both editions bundle Java. The MSI adds a Start Menu shortcut and registers
+`.spad` files. To use the portable edition, extract the entire ZIP and open
+`SecurePad.exe` inside the extracted folder. Both editions are unsigned.
+
 ![SecurePad editor in dark mode with English and Arabic text](assets/screenshots/editor-dark.png)
-
-## Download for Windows
-
-See [GitHub Releases](https://github.com/AbdulrhmanHelmy/securepad/releases) for
-the Windows x64 MSI, portable ZIP, and SHA-256 checksums. Both distributions
-bundle a Java runtime. Use the MSI for Start Menu access and the `.spad` file
-association. To use the portable distribution, extract the entire archive
-and open `SecurePad.exe` inside the extracted folder.
 
 ### Quick start
 
@@ -27,7 +30,8 @@ and open `SecurePad.exe` inside the extracted folder.
 ### Editor and privacy features
 
 - Tabs, rename, Save As, undo and redo, find and replace, word wrap, font zoom,
-  and live word, character, line and column counters.
+  and live word, character, line and column counters for documents up to
+  128 Ki UTF-16 units. Larger documents display their UTF-16 length.
 - UTF-8 import and explicit plaintext export, English and Arabic text,
   and a per-tab right-to-left writing mode.
 - System, dark and light themes, styled password dialogs, and configurable
@@ -73,6 +77,13 @@ clipboard history and existing plaintext copies can expose contents.
 Document names and lengths remain visible. SecurePad has no independent
 security audit. [Threat model](docs/threat-model.md) · [File format](docs/file-format.md) · [Security policy](SECURITY.md)
 
+### Windows file association
+
+In SecurePad, choose **Tools → Windows Default Apps**, search for `.spad`, and
+select SecurePad. Windows keeps your existing default until you change it.
+The MSI uses the same upgrade identity as v1.0.0. Back up your encrypted
+documents, close SecurePad, and run the new MSI under the same Windows account.
+
 ## Build and test
 
 SecurePad uses Java 21, JavaFX and JavaFX CSS, Maven, JCA, JNA for Windows
@@ -105,6 +116,8 @@ installs and removes a test instance under the current Windows user. It
 requires an account without an existing SecurePad installation.
 
 [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Third-party notices](third-party/README.md)
+
+Use `./scripts/test-desktop.ps1 -NativeInput` for OS-injected keystrokes on an unlocked, foreground desktop with the English keyboard layout. See the [release checklist](docs/windows-release.md) for signing and interactive verification.
 
 ## Keyboard shortcuts
 

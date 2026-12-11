@@ -98,6 +98,26 @@ class StorageTest {
         assertEquals(original, Documents.importText(text));
     }
 
+    @Test
+    void checkedSaveRejectsExternalReplacementWithoutChangingTheTarget() throws Exception {
+        Path file = directory.resolve("writing.spad");
+        try (var key = EncryptedFormat.createKey("version check test".toCharArray())) {
+            var base = Documents.saveChecked(file, "initial", key, null);
+            assertEquals(base, Documents.version(file));
+            Documents.save(file, "external edit", key);
+            var external = Documents.version(file);
+            assertNotEquals(base, external);
+            assertThrows(IOException.class, () -> Documents.saveChecked(file, "local edits", key, base));
+            assertEquals(external, Documents.version(file));
+            Files.delete(file);
+            assertThrows(IOException.class, () -> Documents.saveChecked(file, "local edits", key, base));
+            assertFalse(Files.exists(file));
+        }
+        try (var files = Files.list(directory)) {
+            assertEquals(0, files.count());
+        }
+    }
+
     private static void assertEncrypted(Path path, String marker) throws IOException {
         String bytes = new String(Files.readAllBytes(path), StandardCharsets.ISO_8859_1);
         assertFalse(bytes.contains(marker));

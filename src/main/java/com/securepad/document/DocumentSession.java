@@ -1,6 +1,7 @@
 package com.securepad.document;
 
 import com.securepad.crypto.EncryptedFormat;
+import com.securepad.storage.Documents;
 import java.nio.file.Path;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TextArea;
@@ -9,6 +10,7 @@ public final class DocumentSession {
     public final Tab tab = new Tab();
     public final Path recovery;
     public Path path;
+    public Documents.Version savedVersion;
     public String name;
     public EncryptedFormat.Key key;
     public TextArea editor;
