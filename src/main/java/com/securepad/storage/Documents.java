@@ -158,6 +158,7 @@ public final class Documents {
                 : Files.createTempFile(target.getParent(), ".securepad-", ".tmp");
         try {
             if (privateFile && System.getProperty("os.name").startsWith("Windows")) {
+                PrivateFiles.setPrivateWindowsOwner(temporary);
                 PrivateFiles.requirePrivateWindowsAcl(temporary);
             }
             try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {

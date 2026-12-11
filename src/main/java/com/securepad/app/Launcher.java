@@ -23,6 +23,7 @@ public final class Launcher {
                 Application.launch(SecurePad.class, inbox.queued() ? new String[0] : args);
             }
         } catch (IOException failure) {
+            failure.printStackTrace(System.err);
             JOptionPane.showMessageDialog(null, failure.getMessage(), "SecurePad could not start", JOptionPane.ERROR_MESSAGE);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

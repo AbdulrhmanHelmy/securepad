@@ -49,6 +49,18 @@ public final class PrivateFiles {
         }
     }
 
+    public static void setPrivateWindowsOwner(Path freshPath) throws IOException {
+        var view = Files.getFileAttributeView(freshPath, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (view == null) {
+            throw new IOException("The selected location does not support private file permissions.");
+        }
+        var user = currentUser();
+        if (!user.equals(view.getOwner())) {
+            // Elevated Windows tokens can default to the Administrators group as owner.
+            view.setOwner(user);
+        }
+    }
+
     private static UserPrincipal currentUser() throws IOException {
         return FileSystems.getDefault().getUserPrincipalLookupService()
                 .lookupPrincipalByName(System.getProperty("user.name"));

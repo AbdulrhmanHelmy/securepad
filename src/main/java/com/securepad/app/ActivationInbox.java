@@ -26,6 +26,7 @@ final class ActivationInbox implements AutoCloseable {
         directory = data.resolve("activation");
         try {
             Files.createDirectory(directory, PrivateFiles.permissions(true));
+            PrivateFiles.setPrivateWindowsOwner(directory);
         } catch (FileAlreadyExistsException existing) {
             if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
                 throw existing;
