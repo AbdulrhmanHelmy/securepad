@@ -143,10 +143,12 @@ try {
     mvn -B -ntp test-compile org.apache.maven.plugins:maven-dependency-plugin:3.9.0:build-classpath '-Dmdep.outputFile=target/test-classpath'
     if ($LASTEXITCODE -ne 0) { throw 'Fixture generator could not compile' }
     $classpath = 'target/classes;target/test-classes;' + (Get-Content -Raw 'target/test-classpath').Trim()
+    $fixture = Join-Path $testRoot 'fixture.spad'
     $sample = Join-Path $testRoot ('Explorer test ' + [char]0x0639 + '.spad')
-    $fixtureArguments = @('-cp', $classpath, 'com.securepad.app.DesktopSmoke', 'fixture', $sample)
+    $fixtureArguments = @('-cp', $classpath, 'com.securepad.app.DesktopSmoke', 'fixture', $fixture)
     & java @fixtureArguments
     if ($LASTEXITCODE -ne 0) { throw 'Encrypted fixture generation failed' }
+    Move-Item -LiteralPath $fixture -Destination $sample
     Test-Launcher $installed $sample
     Write-Output 'The installed launcher prompted for a valid encrypted fixture with spaces and Arabic in its path.'
     if ($CheckWindows) {

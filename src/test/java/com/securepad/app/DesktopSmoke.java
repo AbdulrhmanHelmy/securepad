@@ -76,6 +76,13 @@ public final class DesktopSmoke {
             }
             return;
         }
+        if (args[0].equals("activation-sender")) {
+            Launcher.main(new String[] {
+                System.getenv("SECUREPAD_TEST_SECOND_DOCUMENT"),
+                System.getenv("SECUREPAD_TEST_ORIGINAL_DOCUMENT")
+            });
+            return;
+        }
         Path output = Path.of(args[0]).toAbsolutePath();
         Files.createDirectories(output);
         Path file = Path.of(args[1]).toAbsolutePath();
@@ -295,9 +302,14 @@ public final class DesktopSmoke {
             try (var key = com.securepad.crypto.EncryptedFormat.createKey(ORIGINAL_PASSWORD.toCharArray())) {
                 Documents.save(second, SAMPLE, key);
             }
-            Process sender = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString(),
-                    "-cp", System.getProperty("java.class.path"), Launcher.class.getName(),
-                    second.toString(), original.toString()).inheritIO().start();
+            var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString(),
+                    "-cp", System.getProperty("java.class.path"), DesktopSmoke.class.getName(), "activation-sender")
+                    .inheritIO();
+            // java.exe can decode Windows command-line arguments with the active ANSI code page.
+            // The Unicode environment preserves both paths when testing IPC on those systems.
+            builder.environment().put("SECUREPAD_TEST_SECOND_DOCUMENT", second.toString());
+            builder.environment().put("SECUREPAD_TEST_ORIGINAL_DOCUMENT", original.toString());
+            Process sender = builder.start();
             try {
                 await(DesktopSmoke::hasDialog, "forwarded password prompt in the primary process");
                 enterPassword(ORIGINAL_PASSWORD);
